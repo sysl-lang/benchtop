@@ -1,0 +1,74 @@
+module sh.sysl.benchtop.virt
+@tests
+
+// The SIO's FIFOs with both cores on threads of their own, each pushing a numbered sequence to the
+// other while it pops the other's. The ring is lock-free: a slot is published by the release of its
+// count and read after the acquire of it, so a word read before its store lands, or a slot freed
+// before its word was read, shows here as a word out of sequence. The cores reach the SIO through
+// the board's bus, as a running core does. On arm64, `pushed`'s release weakened to relaxed fails
+// this with tens of words out of sequence; `popped`'s weakened is not caught (the slot's overwrite
+// would have to pass a read already issued), so there the ordering argument in sio.sysl is the
+// proof. The boot ROM's `step` and `sent` have no thread of their
+// own to race: only core 0 reaches them, before core 1 runs, so its test launches core 1 first.
+
+import sh.sysl.benchtop.v6m.{Cpu, Stop}
+import sysl.threads.scope
+
+private const SIO_AT: u32 = 0xD0000000
+private const WORDS: u32 = 2000000
+
+private struct Exchange
+    m: *Machine
+    // Per core, written by that core's thread alone: words it received out of sequence, and its
+    // FIFO_ST error bits when it finished.
+    wrong: [2]u32
+    errors: [2]u32
+
+// Core `c`'s side of the exchange: push 1 to WORDS to the other core while popping the other's 1 to
+// WORDS, each only when FIFO_ST says it may, so no word is lost to WOF or ROE.
+private exchange(e: *Exchange, c: *Cpu)
+    val m = e.m
+    val k = c.core
+    var sent: u32 = 0
+    var received: u32 = 0
+    while sent < WORDS || received < WORDS
+        val st = board_read(m, c, SIO_AT + FIFO_ST, 4, 0)
+        if sent < WORDS && st & RDY != 0
+            sent += 1
+            board_write(m, c, SIO_AT + FIFO_WR, 4, sent, 0)
+        if received < WORDS && st & VLD != 0
+            received += 1
+            if board_read(m, c, SIO_AT + FIFO_RD, 4, 0) != received then e.wrong[k] += 1
+    e.errors[k] = board_read(m, c, SIO_AT + FIFO_ST, 4, 0) & (WOF | ROE)
+
+// A virt board with core 1 launched through the boot ROM, core 0 popping each echo.
+private launched_virt(m: *Machine)
+    assert(board_named(m, "virt").is_ok())
+    boot(m, [])
+    for w in [0u32, 0, 1, 0x20000100, 0x20040000, 0x20000201]
+        board_write(m, core0(m), SIO_AT + FIFO_WR, 4, w, 0)
+        assert(board_read(m, core0(m), SIO_AT + FIFO_RD, 4, 0) == w, s"the boot ROM echoes $w")
+
+@test("SIO boot ROM: the launch sequence hands core 1 the VTOR and SP it took, and leaves the FIFOs empty")
+sio_boot_rom_launch()
+    val board = machine()
+    val m = &*board
+    launched_virt(m)
+    assert(m.scheduler.launched && core1(m).vtor == 0x20000100 && core1(m).r[13] == 0x20040000)
+    assert(m.devices.sio.step == 0, "the boot ROM waits for a new sequence")
+    for c in [core0(m), core1(m)]
+        assert(board_read(m, c, SIO_AT + FIFO_ST, 4, 0) == RDY, "each FIFO empty, with room, and no error")
+
+@test("SIO FIFOs: both cores' threads pushing and popping at once receive every word, in order")
+sio_fifo_two_thread_exchange()
+    val board = machine()
+    val m = &*board
+    launched_virt(m)
+    var state = Exchange(m, [0, 0], [0, 0])
+    val p = &state
+    scope((s) ->
+        s.spawn(() -> exchange(p, core1(m)))
+        exchange(p, core0(m)))
+    assert(state.wrong == [0u32, 0u32], s"words out of sequence: core 0 ${state.wrong[0]}, core 1 ${state.wrong[1]}")
+    assert(state.errors == [0u32, 0u32], s"FIFO errors: core 0 ${state.errors[0]}, core 1 ${state.errors[1]}")
+    assert(core0(m).stop == Stop.Running && core1(m).stop == Stop.Running)
