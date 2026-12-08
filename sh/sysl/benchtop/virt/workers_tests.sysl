@@ -8,6 +8,7 @@ import sysl.sync.*
 import sysl.time.{monotonic,millis,sleep,Duration}
 import sysl.raw.str_cast
 import sh.sysl.elf as elf
+import sh.sysl.benchtop.v6m.Wire
 
 // Whether `done` comes to hold within `limit`, checked every two milliseconds by a test that sleeps
 // between checks rather than spinning a core. Real time only bounds how long a test may wait; what it
@@ -169,6 +170,8 @@ worker_dual_firmware()
 worker_live_display()
     val board = machine()
     val m = &*board
+    var wire = Wire(m)
+    val w = &wire
     val guest = embed("../../../../examples/touch/demo.elf")
     assert(board_named(m, "boards/touch.hocon").is_ok())
     boot(m,image_of(m, guest).unwrap().view())
@@ -190,7 +193,7 @@ worker_live_display()
     wait_workers(m)
     pause_workers(m)
     val address = u32(elf.read(guest).unwrap().symbol_named("touch_count").unwrap().unwrap().value)
-    assert(cpu.load32(core0(m),address) == 1)
+    assert(cpu.load32(core0(m),w,address) == 1)
     assert(workers_observe(m).running)
 
 @test("CPU workers: WFI can stay parked across budgets and reboot without replacing threads")
@@ -299,6 +302,8 @@ private divide_clocks(m: *Machine, a: u64, b: u64)
 worker_heterogeneous_decode()
     val board = machine()
     val m = &*board
+    var wire = Wire(m)
+    val w = &wire
     val text = """
         board {
           name = decode-test
@@ -318,7 +323,7 @@ worker_heterogeneous_decode()
     // MOVW is undefined to the M0+: HardFault on it, whose vector is 0, a lockup there; nothing written.
     val second = core1(m)
     assert(second.stop == cpu.Stop.Fault && second.stop_at == 0 && second.ipsr == 3 && second.r[0] == 0, f"${second.stop} at 0x${second.stop_at}%x")
-    assert(cpu.load32(second, second.r[13] + 24) == 0x100, "HardFault's frame returns to the MOVW")
+    assert(cpu.load32(second, w, second.r[13] + 24) == 0x100, "HardFault's frame returns to the MOVW")
 
 @test("CPU workers: independent wall pacing supports matching and mixed core models at unequal rates")
 worker_paced_models()
@@ -402,38 +407,45 @@ worker_rejected_clock()
     assert(worker_clock_limit(&m.scheduler, core0(m)) == NEVER && worker_checkpoint(&m.scheduler, core0(m)))
     assert(pump_board(m,1000) && core0(m).retired > 0)
 
-// A machine's bus, but with every read held until the test releases it: `entered` once a read is
+// A device window whose every read is held until the test releases it: `entered` once a read is
 // held, and `release`, set under `gate`, to let it go.
-struct StalledBus
-    machine: *Machine
+struct StalledWindow
     gate: Mutex[int]
     changed: Condvar
     entered: u32
     release: u32
 
-impl cpu.Bus for StalledBus
-    read(*self, c: *cpu.Cpu, address: u32, width: u32, retired: u64) -> u32
+impl BusWindow for StalledWindow
+    read(*self, m: *Machine, c: *cpu.Cpu, a: u32, o: u32, width: u32, n: u64) -> u32
         self.gate.lock_raw()
         atomic_store(&self.entered,1,Release)
         while atomic_load(&self.release,Acquire) == 0 do self.changed.wait(&self.gate)
         self.gate.unlock_raw()
         0
 
-    write(*self, c: *cpu.Cpu, address: u32, width: u32, x: u32, retired: u64) = board_write(self.machine,c,address,width,x,retired)
+    write(*self, m: *Machine, c: *cpu.Cpu, a: u32, o: u32, width: u32, x: u32, n: u64) = ()
+
+// Put window `s` on `m`'s bus at `base`, its 64 KB answering every access there.
+private stall_at(m: *Machine, s: *sync BusWindow, base: u32)
+    val bus = &m.devices.bus
+    val i = bus.attached
+    bus.mapped[i] = Mapped(Device.Console, base, base + 0xffff, NO_IRQS)
+    bus.windows[i] = s
+    bus.attached = i + 1
+    forget_bus_cache(m)
 
 @test("CPU workers: a delayed device on one core cannot stop another core's independently paced execution")
 worker_peer_isolation()
-    // The core's bus holds the stalled bus, so it lives in a box made before the machine, which
-    // outlasts the machine's own drop.
-    val stalled: &StalledBus = StalledBus(null, Mutex.new(0), Condvar.new(), 0, 0)
+    // The machine's bus holds the stalled window, so it lives in a box made before the machine,
+    // which outlasts the machine's own drop. Only core 1's reader reaches its address.
+    val stalled: &StalledWindow = StalledWindow(Mutex.new(0), Condvar.new(), 0, 0)
     val s = &*stalled
     val board = machine()
     val m = &*board
-    s.machine = m
     val reader: [6]u16 = [0x4801,0x6801,0xe7fe,0xbf00,0,0x6000]
     started(m,image([(0x100,SPINNER[..]),(0x200,reader[..])]).view())
+    stall_at(m, s, 0x60000000)
     launch(m,0,0x7000,0x201)
-    core1(m).bus = s
     start_workers(m,true,2000000).unwrap()
     defer stop_workers(m)
     resume_workers(m)

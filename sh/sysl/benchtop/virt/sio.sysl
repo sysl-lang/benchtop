@@ -32,9 +32,11 @@ const FIFO_DEPTH: u32 = 8
  * `fifo[k][popped[k] % 8]`. Each count is written by its own side alone and read by the other with
  * acquire, after a release, which is what makes the ring safe with the cores on two threads: a
  * single-producer single-consumer queue with no lock. `errors[k]` is core k's WOF and ROE, which only
- * core k sets and clears. `locks` has bit k set while spinlock k is claimed, claimed and released
+ * core k sets and clears, with relaxed atomic operations: the SIO is reached through the cores'
+ * shared `*sync` window, where a plain write is refused. `locks` has bit k set while spinlock k is claimed, claimed and released
  * with atomic operations. `step` is the boot ROM's place in the launch sequence, 0 to 5, and `sent`
- * the VTOR and SP it has taken; only core 0 reaches them, before core 1 runs.
+ * the VTOR and SP it has taken; only core 0 reaches them, before core 1 runs, with relaxed atomic
+ * operations, as the FIFO slots are written and read: the window is shared.
  *
  * `late` is `--late-irq` (faults.sysl), 0 for off: a word pushed into an empty FIFO raises its
  * reader's interrupt a number of clocks later drawn by the pushing core, 0 to `late`, from the board
@@ -55,11 +57,16 @@ struct SioState
 /** An SIO as at power-on: both FIFOs empty, no error, every spinlock free, the boot ROM waiting. */
 sio_state() -> SioState = SioState([[0; 8]; 2], [0, 0], [0, 0], [0, 0], 0, 0, [0, 0], 0, [0, 0])
 
+/** `s` as `boot` leaves it: as at power-on, keeping `late`. A free function over the plain `*SioState`
+ * the machine holds, not a `Peripheral.boot`: the cores share the SIO as a `*sync Peripheral`, where
+ * this whole-state write would be refused, and power-on runs before their threads do.
+ */
+private[virt] reset_sio(s: *SioState)
+    val late = s.late
+    *s = sio_state()
+    s.late = late
+
 impl Peripheral for SioState
-    override boot(*self, m: *Machine)
-        val late = self.late
-        *self = sio_state()
-        self.late = late
     override due(*self, m: *Machine, cpu: *Cpu) -> u64 = if self.late == 0 then NEVER else held_until(self, cpu)
     override wake(*self, m: *Machine, cpu: *Cpu) -> u64 = if self.late == 0 then NEVER else held_until(self, cpu)
     override signal(*self, m: *Machine, cpu: *Cpu)
@@ -92,7 +99,7 @@ private sio_read(m: *Machine, s: *SioState, cpu: *Cpu, a: u32, o: u32) -> u32
         FIFO_WR -> 0
         FIFO_RD ->
             if waiting_in(s, k) == 0
-                s.errors[k] |= ROE
+                atomic_or(&s.errors[k], ROE, Relaxed)
                 return 0
 
             pop(s, k)
@@ -111,19 +118,19 @@ private sio_write(m: *Machine, s: *SioState, cpu: *Cpu, a: u32, o: u32, x: u32, 
         return
 
     o match
-        FIFO_ST -> s.errors[k] &= ~(x & (WOF | ROE))
+        FIFO_ST -> atomic_and(&s.errors[k], ~(x & (WOF | ROE)), Relaxed)
         FIFO_WR ->
             val irq = m.devices.bus.fifo_irq
             if k == 0 && !m.scheduler.launched
                 boot_rom(m, s, cpu, x)
             else if s.late != 0
                 if waiting_in(s, 1 - k) == 0 && room_in(s, 1 - k) then atomic_store(&s.release[1 - k], board_time(cpu, n) + cpu.faults.below(s.late + 1), SeqCst)
-                if !push(s, 1 - k, x) then s.errors[k] |= WOF
+                if !push(s, 1 - k, x) then atomic_or(&s.errors[k], WOF, Relaxed)
                 elif m.scheduler.threaded then rouse_core(m, 1 - k)
             else if push(s, 1 - k, x)
                 if m.scheduler.threaded && irq >= 0 then wake_core(m, 1 - k, u32(irq))
             else
-                s.errors[k] |= WOF
+                atomic_or(&s.errors[k], WOF, Relaxed)
         CPUID | FIFO_RD | SPINLOCK_ST -> ()
         _ -> bus_error(cpu, a)
 
@@ -139,7 +146,7 @@ private held_until(s: *SioState, cpu: *Cpu) -> u64
 private sio_raising(s: *SioState, cpu: *Cpu) -> bool
     val k = core_of(cpu)
 
-    waiting_in(s, k) > 0 || s.errors[k] != 0
+    waiting_in(s, k) > 0 || atomic_load(&s.errors[k], Relaxed) != 0
 
 // Claim the spinlock whose bit is `bit`: answer the bit, having claimed it, if it was free, and 0 if
 // it was already claimed. One atomic test-and-set, so of two cores claiming at once exactly one
@@ -152,7 +159,7 @@ private claim(s: *SioState, bit: u32) -> u32
     bit
 
 private fifo_status(m: *Machine, s: *SioState, k: int) -> u32
-    var st = s.errors[k]
+    var st = atomic_load(&s.errors[k], Relaxed)
 
     if waiting_in(s, k) > 0 then st |= VLD
     if (k == 0 && !m.scheduler.launched) || room_in(s, 1 - k) then st |= RDY
@@ -171,14 +178,14 @@ private push(s: *SioState, k: int, x: u32) -> bool
 
     val p = atomic_load(&s.pushed[k], Relaxed)
 
-    s.fifo[k][p % FIFO_DEPTH] = x
+    atomic_store(&s.fifo[k][p % FIFO_DEPTH], x, Relaxed)
     atomic_store(&s.pushed[k], p + 1, Release)
     true
 
 // Pop core k's RX FIFO, which holds a word. The word is read before the release that frees its slot.
 private pop(s: *SioState, k: int) -> u32
     val q = atomic_load(&s.popped[k], Relaxed)
-    val x = s.fifo[k][q % FIFO_DEPTH]
+    val x = atomic_load(&s.fifo[k][q % FIFO_DEPTH], Relaxed)
 
     atomic_store(&s.popped[k], q + 1, Release)
     x
@@ -188,20 +195,21 @@ private pop(s: *SioState, k: int) -> u32
 // again. VTOR, SP and ENTRY may be any word. The echo of ENTRY is the last, and core 1 starts after it.
 private boot_rom(m: *Machine, s: *SioState, cpu: *Cpu, w: u32)
     push(s, 0, w)
+    val step = atomic_load(&s.step, Relaxed)
 
-    if s.step < 2
-        s.step = if w == 0 then s.step + 1 else 0
+    if step < 2
+        atomic_store(&s.step, if w == 0 then step + 1 else 0, Relaxed)
         return
 
-    if s.step == 2
-        s.step = if w == 1 then 3 else if w == 0 then 2 else 0
+    if step == 2
+        atomic_store(&s.step, if w == 1 then 3 else if w == 0 then 2 else 0, Relaxed)
         return
 
-    if s.step < 5
-        s.sent[s.step - 3] = w
-        s.step += 1
+    if step < 5
+        atomic_store(&s.sent[step - 3], w, Relaxed)
+        atomic_store(&s.step, step + 1, Relaxed)
         return
 
-    s.step = 0
-    launch(m, s.sent[0], s.sent[1], w)
+    atomic_store(&s.step, 0, Relaxed)
+    launch(m, atomic_load(&s.sent[0], Relaxed), atomic_load(&s.sent[1], Relaxed), w)
     set_limit(cpu, 0)
