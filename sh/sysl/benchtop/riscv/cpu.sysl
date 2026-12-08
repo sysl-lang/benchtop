@@ -3,7 +3,7 @@ module sh.sysl.benchtop.riscv
 import sysl.raw.ptr_cast
 
 // Little-endian RV32 interpreter. The caller gives a hart a window of RAM, at an address it chooses,
-// and a bus for every other address; a board puts its devices on the bus, and the chip's
+// and, through the run's `Wire`, a bus for every other address; a board puts its devices on the bus, and the chip's
 // integration facts in a `Chip`. `run` is the reference interpreter: it decodes every step, with no
 // cache. `run_threaded` (threaded.sysl) runs the same steps through a decode cache.
 // Unsupported encodings and accesses stop before retirement, with PC and destination preserved.
@@ -45,8 +45,17 @@ impl Bus for NoDevices
 
     write(*self, cpu: *Cpu, a: u32, width: u32, x: u32, n: u64) = halt(cpu, Stop.Unmapped, a)
 
-/** The bus `reset` gives a hart: nothing is on it. */
+/** The bus a run with no board uses: nothing is on it. */
 var nothing_attached = NoDevices()
+
+/** The board one run of a hart reaches: whoever runs the hart erases its board into a `*Bus` in its
+ * own frame and hands the run a pointer to this. The hart holds no way back to its board, so nothing
+ * holding a `*Bus` is stored in a hart and nothing holding one crosses a thread with it. The bus sits
+ * behind a thin pointer because a fat `*Bus` cannot be a handler's C-ABI parameter. A caller outside a
+ * run (a debugger, a test) passes the board it means; `Wire(&nothing_attached)` is none.
+ */
+struct Wire
+    bus: *Bus
 
 struct Cpu
     model: Model
@@ -61,7 +70,6 @@ struct Cpu
     fault_access: Access
     ram: []u8
     base: u32
-    bus: *Bus
     cs: Machine
     peer: *Cpu
     hart: u32
@@ -97,7 +105,6 @@ reset(cpu: *Cpu, model: Model, chip: Chip, ram: []u8, base: u32, entry: u32)
     cpu.fault_access = Access.Fetch
     cpu.ram = ram
     cpu.base = base
-    cpu.bus = &nothing_attached
     if cpu.dec != null && !covers(cpu, cpu.code, cpu.code_lines) then detach_code(cpu)
     reset_machine(cpu)
 
@@ -113,18 +120,18 @@ private[riscv] fault(cpu: *Cpu, why: Stop, at: u32, access: Access)
     cpu.fault_access = access
 
 /** A guest load of `width` (1, 2 or 4) bytes at `address`, as an instruction makes it. */
-read(cpu: *Cpu, address: u32, width: u32) -> u32
+read(cpu: *Cpu, w: *Wire, address: u32, width: u32) -> u32
     if width != 1 && width != 2 && width != 4
         fail(cpu, Stop.Unmapped, address)
         return 0
-    load(cpu, address, width, Access.Load)
+    load(cpu, w, address, width, Access.Load)
 
 /** A guest store of `width` (1, 2 or 4) bytes at `address`, as an instruction makes it. */
-write(cpu: *Cpu, address: u32, width: u32, value: u32)
+write(cpu: *Cpu, w: *Wire, address: u32, width: u32, value: u32)
     if width != 1 && width != 2 && width != 4
         fail(cpu, Stop.Unmapped, address)
         return
-    store(cpu, address, width, value)
+    store(cpu, w, address, width, value)
 
 // The RAM window's offset of an access, or -1 where any byte of it is outside the window.
 @inline
@@ -159,7 +166,7 @@ private[riscv] ram_store(cpu: *Cpu, offset: usize, width: u32, value: u32)
 
 // An aligned access the PMP allows reaches the RAM window, or else the bus. An access that stops the
 // hart answers 0 and changes nothing.
-private[riscv] load(cpu: *Cpu, address: u32, width: u32, access: Access) -> u32
+private[riscv] load(cpu: *Cpu, w: *Wire, address: u32, width: u32, access: Access) -> u32
     if (address & (width - 1)) != 0
         fault(cpu, Stop.Misaligned, address, access)
         return 0
@@ -169,9 +176,9 @@ private[riscv] load(cpu: *Cpu, address: u32, width: u32, access: Access) -> u32
     val offset = window(cpu, address, width)
     if offset >= 0 then return ram_load(cpu, usize(offset), width)
     cpu.fault_access = access
-    cpu.bus.read(cpu, address, width, cpu.retired)
+    w.bus.read(cpu, address, width, cpu.retired)
 
-private[riscv] store(cpu: *Cpu, address: u32, width: u32, value: u32)
+private[riscv] store(cpu: *Cpu, w: *Wire, address: u32, width: u32, value: u32)
     if (address & (width - 1)) != 0
         fault(cpu, Stop.Misaligned, address, Access.Store)
         return
@@ -185,7 +192,7 @@ private[riscv] store(cpu: *Cpu, address: u32, width: u32, value: u32)
         code_written(cpu, u32(offset), width)
         return
     cpu.fault_access = Access.Store
-    cpu.bus.write(cpu, address, width, value, cpu.retired)
+    w.bus.write(cpu, address, width, value, cpu.retired)
 
 /** Another master's store (a DMA, a debugger) into the RAM window; false where it is not all there. */
 external_write(cpu: *Cpu, address: u32, width: u32, value: u32) -> bool
@@ -285,7 +292,7 @@ private execute_system(cpu: *Cpu, insn: u32, next: u32)
 // Execute a canonical 32-bit instruction. Compressed encodings expand into this same path. Decoding
 // and validation finish before anything is committed, through `retire`; a load or store that stops
 // the hart is the only side effect before it, and it leaves `rd` and the PC alone.
-private execute(cpu: *Cpu, insn: u32, length: u32)
+private execute(cpu: *Cpu, w: *Wire, insn: u32, length: u32)
     val rd = (insn >> 7) & 31
     val rs1 = (insn >> 15) & 31
     val rs2 = (insn >> 20) & 31
@@ -321,12 +328,12 @@ private execute(cpu: *Cpu, insn: u32, length: u32)
         0x03 ->
             valid = op == 0 || op == 1 || op == 2 || op == 4 || op == 5
             if valid
-                result = load(cpu, a +% imm, 1u32 << (op & 3), Access.Load)
+                result = load(cpu, w, a +% imm, 1u32 << (op & 3), Access.Load)
                 if op < 2 then result = sext(result, 8u32 << op)
         0x23 ->
             put = false
             valid = op <= 2
-            if valid then store(cpu, a +% store_offset(insn), 1u32 << op, b)
+            if valid then store(cpu, w, a +% store_offset(insn), 1u32 << op, b)
         0x0B ->
             valid = has(cpu.model, EXT_H3BEXTM) && (insn & 0xE2000000) == 0 && (op == 0 || op == 4)
             if valid
@@ -334,7 +341,7 @@ private execute(cpu: *Cpu, insn: u32, length: u32)
                 val bits = ((insn >> 26) & 7) + 1
                 result = (a >> shift) & ((1u32 << bits) - 1)
         0x2F ->
-            atomic_operation(cpu, insn, a, b) match
+            atomic_operation(cpu, w, insn, a, b) match
                 Some(value) -> result = value
                 None -> valid = false
         0x13 | 0x33 ->
@@ -406,14 +413,14 @@ private[riscv] alu_apply(k: u32, a: u32, b: u32) -> u32
  * stopped stays stopped; one asleep wakes when an enabled interrupt is pending, or, after
  * h3.block, on an event.
  */
-run(cpu: *Cpu, budget: u64)
+run(cpu: *Cpu, w: *Wire, budget: u64)
     if !wake(cpu, budget) then return
     // Without the privileged architecture there are no CSRs, no counters, no traps: a stop ends the run.
     val privileged = has(cpu.model, EXT_PRIV)
     var left = budget
     while left != 0 && cpu.stop == Stop.Budget
         left -= 1
-        if privileged then step_privileged(cpu) else step(cpu)
+        if privileged then step_privileged(cpu, w) else step(cpu, w)
 
 // Whether a run of `budget` may take a step: a hart asleep wakes as `run` says; a stopped one stays.
 private[riscv] wake(cpu: *Cpu, budget: u64) -> bool
@@ -432,7 +439,7 @@ wakes_now(cpu: *Cpu) -> bool =
 
 // One step of a hart with the privileged architecture: the cycle count, an interrupt taken in place
 // of an instruction, or an instruction, counted, with a fault it takes turned into its trap.
-private[riscv] step_privileged(cpu: *Cpu)
+private[riscv] step_privileged(cpu: *Cpu, w: *Wire)
     val s = &cpu.cs
     if (s.inhibit & INHIBIT_CY) == 0 then s.cycle +%= 1
     // The interrupt test is two loads and an AND: the external line is cached when it changes.
@@ -440,35 +447,35 @@ private[riscv] step_privileged(cpu: *Cpu)
     val before = cpu.retired
     val counting = (s.inhibit & INHIBIT_IR) == 0
     s.wrote_instret = false
-    step(cpu)
+    step(cpu, w)
     if cpu.retired != before && counting && !s.wrote_instret then s.instret +%= 1
     if cpu.stop != Stop.Budget then resolve_fault(cpu)
 
-private[riscv] step(cpu: *Cpu)
+private[riscv] step(cpu: *Cpu, w: *Wire)
     val pc = cpu.pc
     if (pc & ialign_mask(cpu)) != 0
         fault(cpu, Stop.Misaligned, pc, Access.Fetch)
         return
-    val lo = load(cpu, pc, 2, Access.Fetch)
+    val lo = load(cpu, w, pc, 2, Access.Fetch)
     if cpu.stop != Stop.Budget then return
     cpu.instruction = lo
     if (lo & 3) != 3
         if !has(cpu.model, EXT_C)
             fail(cpu, Stop.Undefined, pc)
             return
-        if has(cpu.model, EXT_ZC) && execute_zcmp(cpu, lo) then return
+        if has(cpu.model, EXT_ZC) && execute_zcmp(cpu, w, lo) then return
         var expanded = decompress(lo)
         if expanded == 0 && has(cpu.model, EXT_ZC) then expanded = decompress_extra(lo)
         if expanded == 0
             fail(cpu, Stop.Undefined, pc)
             return
-        execute(cpu, expanded, 2)
+        execute(cpu, w, expanded, 2)
     else
-        val hi = load(cpu, pc +% 2, 2, Access.Fetch)
+        val hi = load(cpu, w, pc +% 2, 2, Access.Fetch)
         if cpu.stop != Stop.Budget then return
         // A 32-bit instruction must fit a single winning PMP region, even with C.
         if !pmp_allows(cpu, pc, 4, Access.Fetch)
             fault(cpu, Stop.AccessFault, pc, Access.Fetch)
             return
         cpu.instruction = lo | (hi << 16)
-        execute(cpu, cpu.instruction, 4)
+        execute(cpu, w, cpu.instruction, 4)

@@ -23,7 +23,7 @@ module sh.sysl.benchtop.riscv
 // forgets the records it covers, so code that writes code runs the new instruction the next time
 // control reaches it. A host that writes the RAM window itself calls `forget_code`.
 
-type Handler = *extern(*Cpu, *Insn, u64) -> unit
+type Handler = *extern(*Cpu, *Wire, *Insn, u64) -> unit
 
 /** A decoded instruction: its handler; an immediate, a constant result, or a target's record index;
  * its registers; and its length in records (halfwords).
@@ -90,9 +90,9 @@ private forget_range(cpu: *Cpu, offset: u32, width: u32)
 /** Run up to `budget` steps exactly as `run` does, through the decode cache where the hart has one
  * (`use_code_cache`), else through `run`.
  */
-run_threaded(cpu: *Cpu, budget: u64)
+run_threaded(cpu: *Cpu, w: *Wire, budget: u64)
     if cpu.dec == null
-        run(cpu, budget)
+        run(cpu, w, budget)
         return
     if !wake(cpu, budget) then return
     val privileged = has(cpu.model, EXT_PRIV)
@@ -103,13 +103,13 @@ run_threaded(cpu: *Cpu, budget: u64)
             cpu.limit = before + (if left < ~before then left else ~before)
             val ip = &cpu.dec[usize((cpu.pc - cpu.base) >> 1)]
             val f = ip.h
-            f(cpu, ip, before)
+            f(cpu, w, ip, before)
             val done = cpu.retired - before
             if privileged then counted(cpu, done)
             left -= done
             if left == 0 then return
         left -= 1
-        if privileged then step_privileged(cpu) else step(cpu)
+        if privileged then step_privileged(cpu, w) else step(cpu, w)
 
 // Whether the cache's handlers may run from `cpu.pc`: see the top of the file.
 private fast_ready(cpu: *Cpu) -> bool
@@ -150,58 +150,58 @@ private leave(cpu: *Cpu, ip: *Insn, n: u64)
 
 // Go on to the record `ip`, with `n` retired, unless that spends the budget.
 @inline
-private go(cpu: *Cpu, ip: *Insn, n: u64)
+private go(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     if n >= cpu.limit
         leave(cpu, ip, n)
         return
     val f = ip.h
-    become f(cpu, ip, n)
+    become f(cpu, w, ip, n)
 
-h_leave(cpu: *Cpu, ip: *Insn, n: u64) = leave(cpu, ip, n)
+h_leave(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64) = leave(cpu, ip, n)
 
-h_decode(cpu: *Cpu, ip: *Insn, n: u64)
+h_decode(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     decode(cpu, ip)
     val f = ip.h
-    become f(cpu, ip, n)
+    become f(cpu, w, ip, n)
 
-h_nop(cpu: *Cpu, ip: *Insn, n: u64)
-    become go(cpu, after(ip), n + 1)
+h_nop(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
+    become go(cpu, w, after(ip), n + 1)
 
 // LUI, AUIPC, C.LI, C.LUI: a constant, the PC folded in at decode.
-h_constant(cpu: *Cpu, ip: *Insn, n: u64)
+h_constant(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     cpu.r[ip.rd] = ip.imm
-    become go(cpu, after(ip), n + 1)
+    become go(cpu, w, after(ip), n + 1)
 
 // A base or M operation `K` (`alu_key`), on rs2 or, with `IMMEDIATE`, the immediate.
-h_alu[const K: u32, const IMMEDIATE: bool](cpu: *Cpu, ip: *Insn, n: u64)
+h_alu[const K: u32, const IMMEDIATE: bool](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     cpu.r[ip.rd] = alu_apply(K, cpu.r[ip.rs1], if IMMEDIATE then ip.imm else cpu.r[ip.rs2])
-    become go(cpu, after(ip), n + 1)
+    become go(cpu, w, after(ip), n + 1)
 
 // A bit-manipulation operation; the record's immediate is its encoding.
-h_bit(cpu: *Cpu, ip: *Insn, n: u64)
+h_bit(cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     cpu.r[ip.rd] = bit_operation(ip.imm, cpu.r[ip.rs1], cpu.r[ip.rs2]).unwrap()
-    become go(cpu, after(ip), n + 1)
+    become go(cpu, w, after(ip), n + 1)
 
 // JAL to a target decoded as aligned and in the window; its record index is the immediate.
-h_jal[const LINK: bool](cpu: *Cpu, ip: *Insn, n: u64)
+h_jal[const LINK: bool](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     if LINK then cpu.r[ip.rd] = address_of(cpu, ip) + (u32(ip.step) << 1)
-    become go(cpu, record_of(cpu, ip.imm), n + 1)
+    become go(cpu, w, record_of(cpu, ip.imm), n + 1)
 
-h_jalr[const LINK: bool](cpu: *Cpu, ip: *Insn, n: u64)
+h_jalr[const LINK: bool](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     val target = (cpu.r[ip.rs1] +% ip.imm) & ~1u32
     val offset = target -% cpu.base
     if (target & ialign_mask(cpu)) != 0 || usize(offset) >= cpu.ram.len
         leave(cpu, ip, n)
         return
     if LINK then cpu.r[ip.rd] = address_of(cpu, ip) + (u32(ip.step) << 1)
-    become go(cpu, record_of(cpu, offset >> 1), n + 1)
+    become go(cpu, w, record_of(cpu, offset >> 1), n + 1)
 
-h_branch[const K: u32](cpu: *Cpu, ip: *Insn, n: u64)
-    if branch(K, cpu.r[ip.rs1], cpu.r[ip.rs2]) then become go(cpu, record_of(cpu, ip.imm), n + 1)
-    become go(cpu, after(ip), n + 1)
+h_branch[const K: u32](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
+    if branch(K, cpu.r[ip.rs1], cpu.r[ip.rs2]) then become go(cpu, w, record_of(cpu, ip.imm), n + 1)
+    become go(cpu, w, after(ip), n + 1)
 
 // A load of funct3 `K` from the RAM window; off it, or misaligned, it is the interpreter's.
-h_load[const K: u32](cpu: *Cpu, ip: *Insn, n: u64)
+h_load[const K: u32](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     val width = 1u32 << (K & 3)
     val address = cpu.r[ip.rs1] +% ip.imm
     val offset = address -% cpu.base
@@ -210,9 +210,9 @@ h_load[const K: u32](cpu: *Cpu, ip: *Insn, n: u64)
         return
     val value = ram_load(cpu, usize(offset), width)
     cpu.r[ip.rd] = if K < 2 then sext(value, 8u32 << K) else value
-    become go(cpu, after(ip), n + 1)
+    become go(cpu, w, after(ip), n + 1)
 
-h_store[const K: u32](cpu: *Cpu, ip: *Insn, n: u64)
+h_store[const K: u32](cpu: *Cpu, w: *Wire, ip: *Insn, n: u64)
     val width = 1u32 << K
     val address = cpu.r[ip.rs1] +% ip.imm
     val offset = address -% cpu.base
@@ -223,7 +223,7 @@ h_store[const K: u32](cpu: *Cpu, ip: *Insn, n: u64)
     invalidate(cpu, address, width)
     ram_store(cpu, usize(offset), width, cpu.r[ip.rs2])
     code_written(cpu, offset, width)
-    become go(cpu, next, n + 1)
+    become go(cpu, w, next, n + 1)
 
 // ---------------------------------------------------------------------------------------------------
 // The decoder: the record at `ip` gets the handler for the instruction there, or `h_leave`.
