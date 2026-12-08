@@ -258,15 +258,24 @@ const PAGE_MASK: u32 = PAGE_BYTES - 1
 // A line of RAM is the unit a store is checked against for code, once it is on a page that holds some.
 const LINE_SHIFT: u32 = 6
 
-// The handler type: every handler takes the machine, the record it is to execute, and the count of
-// instructions retired so far, and replaces its own frame with the next handler's.
-type Handler = *extern(*Cpu, *Insn, u64) -> unit
+// The handler type: every handler takes the machine, the run's wire to its board, the record it is to
+// execute, and the count of instructions retired so far, and replaces its own frame with the next
+// handler's.
+type Handler = *extern(*Cpu, *Wire, *Insn, u64) -> unit
 
-/** The board's half of an access with no page, which the core reaches through its `bus`: a read
- * answers the value, `width` bytes (1, 2 or 4) zero-extended; a write takes it. Either may stop the
- * core with `halt`. `n` is the count of instructions retired before the one making the access, for a
- * device that answers by the time. The object is the core's one way back to the machine it is part
- * of: each core holds its own.
+/** The board one run of a core reaches: whoever runs the core erases its board into a `*Bus` in its
+ * own frame and hands the run a pointer to this. The core holds no way back to its board, so nothing
+ * holding a `*Bus` is stored in a machine and nothing holding one crosses a thread with it. The bus
+ * sits behind a thin pointer because a fat `*Bus` cannot be a handler's C-ABI parameter. A caller
+ * outside a run (a debugger, a test) passes the board it means; `Wire(&nothing_attached)` is none.
+ */
+struct Wire
+    bus: *Bus
+
+/** The board's half of an access with no page, which the core reaches through the run's `Wire`: a
+ * read answers the value, `width` bytes (1, 2 or 4) zero-extended; a write takes it. Either may stop
+ * the core with `halt`. `n` is the count of instructions retired before the one making the access, for
+ * a device that answers by the time.
  */
 trait Bus
     read(*self, cpu: *Cpu, a: u32, width: u32, n: u64) -> u32
@@ -450,7 +459,6 @@ struct Cpu
     lines: *u8
     dec: *Insn
     predicated: *Handler
-    bus: *Bus
     // The exception model (except.sysl). `r[13]` is the stack pointer in use; `sp_other` is the
     // other one: the main stack's while thread mode runs on the process stack, the process stack's
     // otherwise.
@@ -766,7 +774,6 @@ reset(cpu: *Cpu, mem: &sync Memory, image: []const u8, entry: u32)
 
     attach_memory(cpu, mem)
     clear(cpu, entry)
-    cpu.bus = &nothing_attached
 
 /** Point `cpu` at `mem`, sharing the machine's records; `clear` keeps the attachment. The caller keeps
  * `mem` alive while the core points at it.
@@ -1297,57 +1304,57 @@ store_page(cpu: *Cpu, a: u32, width: u32) -> usize
 // The slow path of a read, `width` bytes at `a`. A page only a debugger's watchpoint or the MPU's view
 // took off the fast path is read in place, as the fast path would have: whatever the MPU had to say
 // about it has been said (`slow_load`).
-slow_read(cpu: *Cpu, a: u32, width: u32, n: u64) -> u32
+slow_read(cpu: *Cpu, w: *Wire, a: u32, width: u32, n: u64) -> u32
     if cpu.watch_count != 0 || cpu.mpu_live
         val page = unwatched_page(cpu, a, width)
         if page != 0 then return host_read(page, a, width)
-    if a >= DWT_BASE && a < PPB_NS_END then return ppb_read(cpu, a, width, n)
-    if cpu.ns then return ns_read(cpu, a, width, n)
+    if a >= DWT_BASE && a < PPB_NS_END then return ppb_read(cpu, w, a, width, n)
+    if cpu.ns then return ns_read(cpu, w, a, width, n)
 
-    cpu.bus.read(cpu, a, width, n)
+    w.bus.read(cpu, a, width, n)
 
-slow_write(cpu: *Cpu, a: u32, width: u32, x: u32, n: u64)
-    if cpu.masking != null then return noted_write(cpu, a, width, x, n)
-    write_through(cpu, a, width, x, n)
+slow_write(cpu: *Cpu, w: *Wire, a: u32, width: u32, x: u32, n: u64)
+    if cpu.masking != null then return noted_write(cpu, w, a, width, x, n)
+    write_through(cpu, w, a, width, x, n)
 
 // A store that may make an exception pending, or clear one, recorded at its clock (masking.sysl).
 @cold
-private noted_write(cpu: *Cpu, a: u32, width: u32, x: u32, n: u64)
-    write_through(cpu, a, width, x, n)
+private noted_write(cpu: *Cpu, w: *Wire, a: u32, width: u32, x: u32, n: u64)
+    write_through(cpu, w, a, width, x, n)
     reconcile_pending(cpu, clock(cpu, n))
 
-private write_through(cpu: *Cpu, a: u32, width: u32, x: u32, n: u64)
+private write_through(cpu: *Cpu, w: *Wire, a: u32, width: u32, x: u32, n: u64)
     if (cpu.watch_count != 0 || cpu.mpu_live) && unwatched_write(cpu, a, width, x) then return
-    if cpu.ns && !(a >= DWT_BASE && a < PPB_NS_END) then return ns_write(cpu, a, width, x, n)
+    if cpu.ns && !(a >= DWT_BASE && a < PPB_NS_END) then return ns_write(cpu, w, a, width, x, n)
     if cpu.mem.flash_overlaps(a, width)
         halt(cpu, Stop.Fault, a)
         return
 
     if a >= DWT_BASE && a < PPB_NS_END
-        ppb_write(cpu, a, width, x, n)
+        ppb_write(cpu, w, a, width, x, n)
         return
 
-    cpu.bus.write(cpu, a, width, x, n)
+    w.bus.write(cpu, a, width, x, n)
 
 // The part of the private peripheral bus the core answers itself: the DWT (dwt.sysl), which is not
 // banked, so either state reaches the one; the system control space; and on a Secure-only core the
 // bus's Non-secure alias, refused by name. The rest between them is the board's. Kept out of the slow
 // paths above so that they stay small enough for the accesses' fast paths to take them in.
-ppb_read(cpu: *Cpu, a: u32, width: u32, n: u64) -> u32
-    if a < SCS then return dwt_read(cpu, a, width, n)
-    if cpu.ns then return ns_ppb_read(cpu, a, width, n)
+ppb_read(cpu: *Cpu, w: *Wire, a: u32, width: u32, n: u64) -> u32
+    if a < SCS then return dwt_read(cpu, w, a, width, n)
+    if cpu.ns then return ns_ppb_read(cpu, w, a, width, n)
     if a < SCS_END then return scs_read(cpu, a, width, n)
     if cpu.security && a >= PPB_NS then return alias_read(cpu, a, width, n)
 
-    cpu.bus.read(cpu, a, width, n)
+    w.bus.read(cpu, a, width, n)
 
-ppb_write(cpu: *Cpu, a: u32, width: u32, x: u32, n: u64)
-    if a < SCS then return dwt_write(cpu, a, width, x, n)
-    if cpu.ns then return ns_ppb_write(cpu, a, width, x, n)
+ppb_write(cpu: *Cpu, w: *Wire, a: u32, width: u32, x: u32, n: u64)
+    if a < SCS then return dwt_write(cpu, w, a, width, x, n)
+    if cpu.ns then return ns_ppb_write(cpu, w, a, width, x, n)
     if a < SCS_END then return scs_write(cpu, a, width, x, n)
     if cpu.security && a >= PPB_NS then return alias_write(cpu, a, width, x, n)
 
-    cpu.bus.write(cpu, a, width, x, n)
+    w.bus.write(cpu, a, width, x, n)
 
 // The `width` bytes at `a` on the host page `page`, zero-extended; and storing them.
 @inline
@@ -1389,10 +1396,10 @@ low_bytes(x: u32, width: u32) -> u32 = if width == 4 then x else x & ((1 << (wid
 // as it was, and the instruction stops on it (`stop_access`). The test is in the slow path alone; on
 // the fast path the answer is a constant, and the handler's check of it folds away.
 @inline
-load(cpu: *Cpu, a: u32, width: u32, n: u64, into: *u32) -> bool
+load(cpu: *Cpu, w: *Wire, a: u32, width: u32, n: u64, into: *u32) -> bool
     val page = page_for(cpu, a, width)
 
-    if page == 0 then return slow_load(cpu, a, width, n, into)
+    if page == 0 then return slow_load(cpu, w, a, width, n, into)
 
     into[0] = host_read(page, a, width)
     true
@@ -1405,12 +1412,12 @@ load(cpu: *Cpu, a: u32, width: u32, n: u64, into: *u32) -> bool
 // table the fast path reads holds only pages its view lets the access make whole (mpu.sysl). Nor does
 // one the bus answers with an error, which takes a precise BusFault (`bus_error`).
 @noinline
-slow_load(cpu: *Cpu, a: u32, width: u32, n: u64, into: *u32) -> bool
+slow_load(cpu: *Cpu, w: *Wire, a: u32, width: u32, n: u64, into: *u32) -> bool
     if cpu.watch_count != 0 && watch_reached(cpu, a, width, false) then return false
     if cpu.mpu_live && mpu_refuses(cpu, a, width, false) then return false
 
     cpu.access = Access.Data
-    val x = slow_read(cpu, a, width, n)
+    val x = slow_read(cpu, w, a, width, n)
     cpu.access = Access.Host
 
     if cpu.stop != Stop.Running || cpu.access_faulted then return false
@@ -1419,10 +1426,10 @@ slow_load(cpu: *Cpu, a: u32, width: u32, n: u64, into: *u32) -> bool
     true
 
 @inline
-store(cpu: *Cpu, a: u32, x: u32, width: u32, n: u64) -> bool
+store(cpu: *Cpu, w: *Wire, a: u32, x: u32, width: u32, n: u64) -> bool
     val page = store_page(cpu, a, width)
 
-    if page == 0 then return slow_store(cpu, a, x, width, n)
+    if page == 0 then return slow_store(cpu, w, a, x, width, n)
 
     host_write(page, a, width, x)
     stored(cpu, a, width)
@@ -1430,72 +1437,72 @@ store(cpu: *Cpu, a: u32, x: u32, width: u32, n: u64) -> bool
 
 // The slow path of `store`, out of line as `slow_load` is.
 @noinline
-slow_store(cpu: *Cpu, a: u32, x: u32, width: u32, n: u64) -> bool
+slow_store(cpu: *Cpu, w: *Wire, a: u32, x: u32, width: u32, n: u64) -> bool
     if cpu.watch_count != 0 && watch_reached(cpu, a, width, true) then return false
     if cpu.mpu_live && mpu_refuses(cpu, a, width, true) then return false
     cpu.access = Access.Data
-    slow_write(cpu, a, width, low_bytes(x, width), n)
+    slow_write(cpu, w, a, width, low_bytes(x, width), n)
     cpu.access = Access.Host
     cpu.stop == Stop.Running && !cpu.access_faulted
 
 // The same accesses where nothing stops on them: the exception model's stacking and the host's own.
 @inline
-read32(cpu: *Cpu, a: u32, n: u64) -> u32
+read32(cpu: *Cpu, w: *Wire, a: u32, n: u64) -> u32
     val page = page_for(cpu, a, 4)
 
-    if page == 0 then return slow_read(cpu, a, 4, n)
+    if page == 0 then return slow_read(cpu, w, a, 4, n)
 
     host_read(page, a, 4)
 
 @inline
-read16(cpu: *Cpu, a: u32, n: u64) -> u32
+read16(cpu: *Cpu, w: *Wire, a: u32, n: u64) -> u32
     val page = page_for(cpu, a, 2)
 
-    if page == 0 then return slow_read(cpu, a, 2, n)
+    if page == 0 then return slow_read(cpu, w, a, 2, n)
 
     host_read(page, a, 2)
 
 @inline
-read8(cpu: *Cpu, a: u32, n: u64) -> u32
+read8(cpu: *Cpu, w: *Wire, a: u32, n: u64) -> u32
     val page = page_of(cpu, a)
 
-    if page == 0 then return slow_read(cpu, a, 1, n)
+    if page == 0 then return slow_read(cpu, w, a, 1, n)
 
     host_read(page, a, 1)
 
 @inline
-write(cpu: *Cpu, a: u32, width: u32, x: u32, n: u64)
+write(cpu: *Cpu, w: *Wire, a: u32, width: u32, x: u32, n: u64)
     val page = store_page(cpu, a, width)
 
     if page == 0
-        slow_write(cpu, a, width, low_bytes(x, width), n)
+        slow_write(cpu, w, a, width, low_bytes(x, width), n)
         return
 
     host_write(page, a, width, x)
     stored(cpu, a, width)
 
 @inline
-write32(cpu: *Cpu, a: u32, x: u32, n: u64) = write(cpu, a, 4, x, n)
+write32(cpu: *Cpu, w: *Wire, a: u32, x: u32, n: u64) = write(cpu, w, a, 4, x, n)
 
 @inline
-write16(cpu: *Cpu, a: u32, x: u32, n: u64) = write(cpu, a, 2, x, n)
+write16(cpu: *Cpu, w: *Wire, a: u32, x: u32, n: u64) = write(cpu, w, a, 2, x, n)
 
 @inline
-write8(cpu: *Cpu, a: u32, x: u32, n: u64) = write(cpu, a, 1, x, n)
+write8(cpu: *Cpu, w: *Wire, a: u32, x: u32, n: u64) = write(cpu, w, a, 1, x, n)
 
 // The host's own accesses see the memory as Secure state does, whichever state the core is in
 // (t2nonsecure.sysl): a Non-secure core's attribution checks are for its guest's accesses alone.
-load32(cpu: *Cpu, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, a, 4) else read32(cpu, a, cpu.retired)
+load32(cpu: *Cpu, w: *Wire, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, w, a, 4) else read32(cpu, w, a, cpu.retired)
 
-load16(cpu: *Cpu, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, a, 2) else read16(cpu, a, cpu.retired)
+load16(cpu: *Cpu, w: *Wire, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, w, a, 2) else read16(cpu, w, a, cpu.retired)
 
-load8(cpu: *Cpu, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, a, 1) else read8(cpu, a, cpu.retired)
+load8(cpu: *Cpu, w: *Wire, a: u32) -> u32 = if cpu.ns then secure_view_read(cpu, w, a, 1) else read8(cpu, w, a, cpu.retired)
 
-store32(cpu: *Cpu, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, a, 4, x) else write32(cpu, a, x, cpu.retired)
+store32(cpu: *Cpu, w: *Wire, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, w, a, 4, x) else write32(cpu, w, a, x, cpu.retired)
 
-store16(cpu: *Cpu, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, a, 2, x) else write16(cpu, a, x, cpu.retired)
+store16(cpu: *Cpu, w: *Wire, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, w, a, 2, x) else write16(cpu, w, a, x, cpu.retired)
 
-store8(cpu: *Cpu, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, a, 1, x) else write8(cpu, a, x, cpu.retired)
+store8(cpu: *Cpu, w: *Wire, a: u32, x: u32) = if cpu.ns then secure_view_write(cpu, w, a, 1, x) else write8(cpu, w, a, x, cpu.retired)
 
 // ---------------------------------------------------------------------------------------------------
 // Flags.
