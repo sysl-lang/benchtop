@@ -1,6 +1,6 @@
 # Firmware-driven visual workbench
 
-From the repository root, build benchtop with sysl 0.6.2 and installed SDL3:
+From the repository root, build benchtop with sysl 0.18.1 and installed SDL3:
 
 ```sh
 sysl build . -o benchtop
